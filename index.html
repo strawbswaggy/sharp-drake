@@ -105,7 +105,7 @@
     .note-banner strong { color: var(--bunny-cream); display: block; }
     .note-banner span { color: var(--muted); font-size: 0.86rem; }
 
-    .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .tab {
       border: 1px solid var(--line); background: var(--surface); color: var(--muted);
       padding: 8px 14px; border-radius: 999px; font-weight: 700; font-size: 0.86rem; cursor: pointer;
@@ -133,7 +133,7 @@
     .media { aspect-ratio: 16 / 10; background: #0d101c; cursor: pointer; position: relative; }
     .media img, .media video { width: 100%; height: 100%; object-fit: cover; display: block; }
     .card-body { padding: 12px 14px; display: grid; gap: 8px; }
-    .title { font-weight: 700; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .title { font-weight: 700; font-size: 0.9rem; white-space: nowrap; overflow: ellipsis; overflow: hidden; }
     .meta { font-size: 0.76rem; color: var(--muted); display: flex; justify-content: space-between; }
     .card-actions { display: flex; gap: 6px; }
     .mini {
@@ -158,11 +158,11 @@
     .modal-stage img, .modal-stage video { max-width: 100%; max-height: 72vh; }
 
     .toast {
-      position: fixed; bottom: 20px; right: 20px; z-index: 60;
+      position: fixed; bottom: 76px; right: 20px; z-index: 60;
       background: var(--surface-2); border: 1px solid var(--bunny-blush); color: var(--bunny-cream);
       padding: 11px 16px; border-radius: 13px; font-weight: 700; font-size: 0.86rem;
       opacity: 0; transform: translateY(10px); transition: 0.2s ease; pointer-events: none;
-      max-width: min(420px, calc(100vw - 40px));
+      max-width: min(440px, calc(100vw - 40px));
     }
     .toast.show { opacity: 1; transform: translateY(0); }
   </style>
@@ -213,6 +213,7 @@
       <button class="tab" data-filter="image">Photos</button>
       <button class="tab" data-filter="video">Videos</button>
       <button class="tab" data-filter="fav">Favorites</button>
+      <button class="tab" data-filter="trash" id="trashTab">Trash (0)</button>
     </div>
 
     <div class="drop" id="dropZone">
@@ -245,6 +246,8 @@
     const DRIVE_SUPABASE_KEY = 'sb_publishable_BhYhqG2ZbvSEOgCyOnijnA_sMW59m6y';
     const DRIVE_BUCKET = 'media';
     const SHARED_VAULT_ID = 'web-whiskers-shared-vault';
+    const TRASH_DAYS = 30;
+    const TRASH_MS = TRASH_DAYS * 24 * 60 * 60 * 1000;
 
     const driveSb = supabase.createClient(DRIVE_SUPABASE_URL, DRIVE_SUPABASE_KEY, {
       realtime: { params: { eventsPerSecond: 10 } }
@@ -261,7 +264,25 @@
       t.textContent = msg;
       t.classList.add('show');
       clearTimeout(toast._t);
-      toast._t = setTimeout(() => t.classList.remove('show'), 3200);
+      toast._t = setTimeout(() => t.classList.remove('show'), 3600);
+    }
+
+    function getDeletedMs(f) {
+      const raw = f.deleted_at ?? f.deletedAt ?? null;
+      if (!raw) return null;
+      const ms = typeof raw === 'number' ? raw : Date.parse(raw);
+      return Number.isFinite(ms) ? ms : null;
+    }
+
+    function isExpired(f) {
+      const d = getDeletedMs(f);
+      return d !== null && (Date.now() - d) >= TRASH_MS;
+    }
+
+    function daysLeft(f) {
+      const d = getDeletedMs(f);
+      if (d === null) return TRASH_DAYS;
+      return Math.max(0, Math.ceil((TRASH_MS - (Date.now() - d)) / (24 * 60 * 60 * 1000)));
     }
 
     async function sha256(text) {
@@ -298,6 +319,19 @@
       r.onerror = () => rej(r.error);
     });
 
+    async function purgeExpiredLocal() {
+      const expired = files.filter(isExpired);
+      for (const f of expired) {
+        if (cloudReady) {
+          if (f.storage_path) await driveSb.storage.from(DRIVE_BUCKET).remove([f.storage_path]);
+          await driveSb.from('files').delete().eq('id', f.id);
+        } else {
+          await idbDel('files', f.id);
+        }
+      }
+      if (expired.length) files = files.filter(f => !isExpired(f));
+    }
+
     function subscribeRealtime() {
       if (channel) {
         driveSb.removeChannel(channel);
@@ -327,13 +361,15 @@
           cloudReady = true;
           subscribeRealtime();
         }
+        await purgeExpiredLocal();
         $('syncChip').textContent = 'Cloud Synced ☁️';
-        $('syncDetail').textContent = 'Connected to Supabase—uploads sync across every device.';
+        $('syncDetail').textContent = 'Connected to Supabase—deleted items stay in Trash for 30 days.';
       } catch (err) {
         cloudReady = false;
         lastSyncError = err?.message || err?.code || String(err);
         folders = await idbAll('folders');
         files = await idbAll('files');
+        await purgeExpiredLocal();
         $('syncChip').textContent = 'Local Fallback (tap)';
         $('syncDetail').textContent = `Cloud error: ${lastSyncError}`;
         if (!silent) console.warn('Safe Space cloud sync error:', err);
@@ -347,14 +383,60 @@
       return '';
     }
 
+    async function moveToTrash(f) {
+      const nowIso = new Date().toISOString();
+      if (cloudReady) {
+        const { error } = await driveSb.from('files').update({ deleted_at: nowIso }).eq('id', f.id);
+        if (error) return toast(`Trash: ${error.message}`);
+      } else {
+        f.deletedAt = Date.now();
+        await idbPut('files', f);
+      }
+      toast('Moved to Trash (30 days)');
+      await refresh(true);
+    }
+
+    async function restoreFromTrash(f) {
+      if (cloudReady) {
+        const { error } = await driveSb.from('files').update({ deleted_at: null }).eq('id', f.id);
+        if (error) return toast(`Restore: ${error.message}`);
+      } else {
+        f.deletedAt = null;
+        await idbPut('files', f);
+      }
+      toast('Restored to vault');
+      await refresh(true);
+    }
+
+    async function deleteForever(f) {
+      if (!confirm(`Delete "${f.name}" permanently?`)) return;
+      if (cloudReady) {
+        if (f.storage_path) await driveSb.storage.from(DRIVE_BUCKET).remove([f.storage_path]);
+        const { error } = await driveSb.from('files').delete().eq('id', f.id);
+        if (error) return toast(`Delete: ${error.message}`);
+      } else {
+        await idbDel('files', f.id);
+      }
+      toast('Deleted forever');
+      await refresh(true);
+    }
+
     function render() {
+      const trashedAll = files.filter(f => getDeletedMs(f) !== null && !isExpired(f));
+      $('trashTab').textContent = `Trash (${trashedAll.length})`;
+
+      const inTrash = filter === 'trash';
+      $('dropZone').classList.toggle('hidden', inTrash);
+
       const curFolder = folders.find(x => x.id === folderId);
-      $('crumbBar').innerHTML = curFolder
-        ? `<button class="btn" id="backBtn">← Back to All</button> <span>🐰 ${curFolder.name}</span>`
-        : '🕸️ Safe Space Vault';
+      $('crumbBar').innerHTML = inTrash
+        ? '🗑️ Trash — items auto-delete after 30 days'
+        : curFolder
+          ? `<button class="btn" id="backBtn">← Back to All</button> <span>🐰 ${curFolder.name}</span>`
+          : '🕸️ Safe Space Vault';
       $('backBtn')?.addEventListener('click', () => { folderId = null; render(); });
 
-      const visibleFolders = (filter === 'all' && !search)
+      const visibleFolders = (!inTrash && filter === 'all' && !search)
         ? folders.filter(f => (f.parent_id ?? f.parentId ?? null) === folderId)
         : [];
 
@@ -390,6 +472,10 @@
 
       const q = search.toLowerCase();
       const visibleFiles = files.filter(f => {
+        if (isExpired(f)) return false;
+        const deleted = getDeletedMs(f) !== null;
+        if (inTrash) return deleted && (!q || f.name.toLowerCase().includes(q));
+        if (deleted) return false;
         if (q) return f.name.toLowerCase().includes(q);
         if (filter === 'image') return f.type.startsWith('image/');
         if (filter === 'video') return f.type.startsWith('video/');
@@ -409,35 +495,35 @@
           </div>
           <div class="card-body">
             <div class="title" title="${f.name}">${f.name}</div>
-            <div class="meta"><span>${isVid ? '🎬 Video' : '🖼️ Photo'}</span><span>${((f.size || 0) / 1048576).toFixed(1)} MB</span></div>
+            <div class="meta">
+              <span>${inTrash ? `⏳ ${daysLeft(f)}d left` : (isVid ? '🎬 Video' : '🖼️ Photo')}</span>
+              <span>${((f.size || 0) / 1048576).toFixed(1)} MB</span>
+            </div>
             <div class="card-actions">
-              <button class="mini fav">${f.favorite ? '💖' : '🤍'}</button>
-              <button class="mini open">View</button>
-              <button class="mini del">🗑️</button>
+              ${inTrash
+                ? `<button class="mini restore">↩️ Restore</button><button class="mini del">Delete Forever</button>`
+                : `<button class="mini fav">${f.favorite ? '💖' : '🤍'}</button><button class="mini open">View</button><button class="mini del">🗑️</button>`
+              }
             </div>
           </div>
         `;
         card.querySelector('.media').onclick = () => openModal(f, src);
-        card.querySelector('.open').onclick = () => openModal(f, src);
-        card.querySelector('.fav').onclick = async () => {
-          if (cloudReady) {
-            await driveSb.from('files').update({ favorite: !f.favorite }).eq('id', f.id);
-          } else {
-            f.favorite = !f.favorite;
-            await idbPut('files', f);
-          }
-          await refresh(true);
-        };
-        card.querySelector('.del').onclick = async () => {
-          if (cloudReady) {
-            if (f.storage_path) await driveSb.storage.from(DRIVE_BUCKET).remove([f.storage_path]);
-            await driveSb.from('files').delete().eq('id', f.id);
-          } else {
-            await idbDel('files', f.id);
-          }
-          toast('Removed');
-          await refresh(true);
-        };
+        if (inTrash) {
+          card.querySelector('.restore').onclick = () => restoreFromTrash(f);
+          card.querySelector('.del').onclick = () => deleteForever(f);
+        } else {
+          card.querySelector('.open').onclick = () => openModal(f, src);
+          card.querySelector('.fav').onclick = async () => {
+            if (cloudReady) {
+              await driveSb.from('files').update({ favorite: !f.favorite }).eq('id', f.id);
+            } else {
+              f.favorite = !f.favorite;
+              await idbPut('files', f);
+            }
+            await refresh(true);
+          };
+          card.querySelector('.del').onclick = () => moveToTrash(f);
+        }
         $('filesGrid').appendChild(card);
       }
     }
@@ -464,14 +550,14 @@
           if (upErr) { toast(`Storage: ${upErr.message}`); continue; }
           const { error: dbErr } = await driveSb.from('files').insert({
             name: file.name, type: file.type, size: file.size,
-            folder_id: folderId, storage_path: path, favorite: false
+            folder_id: folderId, storage_path: path, favorite: false, deleted_at: null
           });
           if (dbErr) { toast(`DB: ${dbErr.message}`); continue; }
           uploaded++;
         } else {
           await idbPut('files', {
             id: crypto.randomUUID(), name: file.name, type: file.type, size: file.size,
-            folderId, favorite: false, createdAt: Date.now(), blob: file
+            folderId, favorite: false, deletedAt: null, createdAt: Date.now(), blob: file
           });
           uploaded++;
         }
@@ -533,7 +619,11 @@
     });
 
     $('searchInput').oninput = (e) => { search = e.target.value.trim(); render(); };
-    const goHome = () => { filter = 'all'; folderId = null; search = ''; $('searchInput').value = ''; render(); };
+    const goHome = () => {
+      filter = 'all'; folderId = null; search = ''; $('searchInput').value = '';
+      document.querySelectorAll('.tab').forEach((t, i) => t.classList.toggle('active', i === 0));
+      render();
+    };
     $('goHome').onclick = goHome;
     $('goHomeTitle').onclick = goHome;
     $('modalClose').onclick = () => { $('modal').classList.remove('open'); $('modalStage').innerHTML = ''; };
